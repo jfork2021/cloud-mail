@@ -1,0 +1,235 @@
+name: Deploy release to Cloudflare Workers
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-cloud-mail-release
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and deploy release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out release branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: release
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "11"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: mail-worker/pnpm-lock.yaml
+
+      - name: Install worker dependencies
+        working-directory: mail-worker
+        run: pnpm install --frozen-lockfile
+
+      - name: Disable Wrangler telemetry
+        working-directory: mail-worker
+        run: pnpm exec wrangler telemetry disable
+
+      - name: Render Wrangler config from GitHub Actions Secrets
+        working-directory: mail-worker
+        env:
+          NAME: ${{ secrets.NAME || 'cloud-mail' }}
+          CUSTOM_DOMAIN: ${{ secrets.CUSTOM_DOMAIN }}
+          DOMAIN: ${{ secrets.DOMAIN }}
+          ADMIN: ${{ secrets.ADMIN }}
+          PASSWORD: ${{ secrets.PASSWORD }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+          KV_NAMESPACE_ID: ${{ secrets.KV_NAMESPACE_ID }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          PROJECT_LINK: ${{ secrets.PROJECT_LINK }}
+          AI_MODEL: ${{ secrets.AI_MODEL || '@cf/meta/llama-3.1-8b-instruct-fast' }}
+          EMAIL: ${{ secrets.EMAIL }}
+          ANALYSIS_CACHE: ${{ secrets.ANALYSIS_CACHE || 'false' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          def fail(message):
+              print(f"::error::{message}")
+              raise SystemExit(1)
+
+          def toml_string(value):
+              # JSON basic-string escaping is compatible with TOML basic strings.
+              return json.dumps(value, ensure_ascii=False)
+
+          def drop_table(text, header):
+              lines = text.splitlines(keepends=True)
+              output = []
+              skipping = False
+              for line in lines:
+                  if line.strip() == header:
+                      skipping = True
+                      continue
+                  if skipping:
+                      if line.lstrip().startswith("["):
+                          skipping = False
+                      else:
+                          continue
+                  output.append(line)
+              return "".join(output)
+
+          template_path = Path("wrangler-action.toml")
+          if not template_path.is_file():
+              fail("mail-worker/wrangler-action.toml is missing from this release")
+          text = template_path.read_text(encoding="utf-8")
+
+          name = os.environ.get("NAME", "").strip() or "cloud-mail"
+          if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+              fail("NAME is not a valid Worker name")
+
+          domain_raw = os.environ.get("DOMAIN", "")
+          try:
+              domains = json.loads(domain_raw)
+          except json.JSONDecodeError:
+              fail("DOMAIN must be a JSON array, for example [\"example.com\"]")
+          if not isinstance(domains, list) or not domains or not all(
+              isinstance(item, str) and item.strip() for item in domains
+          ):
+              fail("DOMAIN must be a non-empty JSON array of domain names")
+
+          admin = os.environ.get("ADMIN", "")
+          jwt_secret = os.environ.get("JWT_SECRET", "")
+          d1_id = os.environ.get("D1_DATABASE_ID", "")
+          kv_id = os.environ.get("KV_NAMESPACE_ID", "")
+          for label, value in (
+              ("ADMIN", admin),
+              ("JWT_SECRET", jwt_secret),
+              ("D1_DATABASE_ID", d1_id),
+              ("KV_NAMESPACE_ID", kv_id),
+          ):
+              if not value:
+                  fail(f"Required secret {label} is empty")
+
+          password = os.environ.get("PASSWORD", "")
+          custom_domain = os.environ.get("CUSTOM_DOMAIN", "").strip()
+          r2_bucket = os.environ.get("R2_BUCKET_NAME", "").strip()
+          project_link = os.environ.get("PROJECT_LINK", "")
+          ai_model = os.environ.get("AI_MODEL", "") or "@cf/meta/llama-3.1-8b-instruct-fast"
+          analysis_cache = os.environ.get("ANALYSIS_CACHE", "") or "false"
+          email_sending = os.environ.get("EMAIL", "")
+
+          if custom_domain and not re.fullmatch(
+              r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", custom_domain
+          ):
+              fail("CUSTOM_DOMAIN must be a hostname without a scheme or path")
+
+          # Optional blocks follow the same rules as the upstream workflow.
+          if not custom_domain:
+              text = drop_table(text, "[[routes]]")
+          if not r2_bucket:
+              text = drop_table(text, "[[r2_buckets]]")
+              print("::warning title=R2 binding omitted::R2_BUCKET_NAME is not configured; the deployed Worker will have no r2 binding.")
+          if not project_link:
+              text = re.sub(r"(?m)^project_link = .*\n?", "", text)
+          if email_sending:
+              text = text.rstrip() + '\n\n[[send_email]]\nname = "email"\n'
+
+          replacements = {
+              '"${NAME}"': toml_string(name),
+              '"${CUSTOM_DOMAIN}"': toml_string(custom_domain),
+              '"${D1_DATABASE_ID}"': toml_string(d1_id),
+              '"${KV_NAMESPACE_ID}"': toml_string(kv_id),
+              '"${R2_BUCKET_NAME}"': toml_string(r2_bucket),
+              '"${ADMIN}"': toml_string(admin),
+              '"${PASSWORD}"': toml_string(password),
+              '"${JWT_SECRET}"': toml_string(jwt_secret),
+              '"${PROJECT_LINK}"': toml_string(project_link),
+              '"${AI_MODEL}"': toml_string(ai_model),
+              '"${ANALYSIS_CACHE}"': toml_string(analysis_cache),
+              # DOMAIN is stored as a TOML array, not a string.
+              '"${DOMAIN}"': json.dumps(domains, ensure_ascii=False),
+          }
+          for token, value in replacements.items():
+              text = text.replace(token, value)
+
+          unresolved = sorted(set(re.findall(r"\$\{[A-Z0-9_]+\}", text)))
+          if unresolved:
+              fail("Unresolved Wrangler template placeholders: " + ", ".join(unresolved))
+
+          try:
+              parsed = tomllib.loads(text)
+          except tomllib.TOMLDecodeError as error:
+              fail(f"Rendered Wrangler config is not valid TOML: {error}")
+
+          if parsed.get("name") != name or parsed.get("vars", {}).get("domain") != domains:
+              fail("Rendered Wrangler config failed validation")
+
+          Path("wrangler-release.toml").write_text(text, encoding="utf-8")
+          bindings = ["db", "kv", "ai", "assets", "ws"]
+          if r2_bucket:
+              bindings.insert(2, "r2")
+          print(f"Rendered production config for Worker {name!r}; bindings: {', '.join(bindings)}")
+          PY
+
+      - name: Deploy to Cloudflare Workers
+        working-directory: mail-worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          set -euo pipefail
+          pnpm exec wrangler deploy -c wrangler-release.toml 2>&1 | tee deploy.log
+
+      - name: Initialize database when required by this release
+        working-directory: mail-worker
+        env:
+          CUSTOM_DOMAIN: ${{ secrets.CUSTOM_DOMAIN }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ ! -f src/api/init-api.js ]; then
+            echo "This release initializes and migrates its database automatically; no init request is needed."
+            exit 0
+          fi
+
+          if [ -n "${CUSTOM_DOMAIN:-}" ]; then
+            base_url="https://${CUSTOM_DOMAIN}"
+          else
+            base_url="$(sed -E $'s/\x1B\\[[0-9;]*[mK]//g' deploy.log | grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' | head -n1 || true)"
+          fi
+          if [ -z "${base_url:-}" ]; then
+            echo "::error::Could not determine the Worker URL. Set the CUSTOM_DOMAIN secret and re-run."
+            exit 1
+          fi
+
+          encoded_secret="$(python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["JWT_SECRET"], safe=""))')"
+          for attempt in 1 2 3 4 5 6; do
+            : > response.txt
+            http_code="$(curl --silent --show-error --location --max-time 30 --output response.txt --write-out '%{http_code}' "${base_url}/api/init/${encoded_secret}" || true)"
+            response_body="$(cat response.txt 2>/dev/null || true)"
+            if [ "${response_body}" = "success" ]; then
+              echo "Database initialization completed."
+              exit 0
+            fi
+            echo "Initialization attempt ${attempt} returned HTTP ${http_code}; retrying in 10 seconds."
+            sleep 10
+          done
+
+          echo "::error::Database initialization failed: HTTP ${http_code}, response: ${response_body}"
+          exit 1

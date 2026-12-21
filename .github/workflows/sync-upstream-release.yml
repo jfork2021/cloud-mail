@@ -2,9 +2,9 @@ name: Sync and deploy upstream release
 
 # This workflow lives on main so that release can remain a pure, fast-forward-only
 # mirror of the selected upstream release commit. GitHub only runs scheduled
-# workflows from the default branch. After release moves, this workflow dispatches
-# the upstream deployment workflow located on release, which uses the repository's
-# GitHub Actions Secrets to deploy to Cloudflare Workers.
+# workflows from the default branch. After release moves, this workflow calls
+# deploy-release.yml, which uses the repository's GitHub Actions Secrets to build
+# and deploy the release branch to Cloudflare Workers.
 on:
   schedule:
     - cron: "17 * * * *"
@@ -27,7 +27,7 @@ jobs:
       updated: ${{ steps.sync.outputs.updated }}
     steps:
       - name: Check out automation branch
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -101,16 +101,7 @@ jobs:
     needs: fast-forward-release
     # Deploy on a new upstream release, or when manually re-running this workflow.
     if: needs.fast-forward-release.outputs.updated == 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    uses: ./.github/workflows/deploy-release.yml
+    secrets: inherit
     permissions:
-      actions: write
       contents: read
-    steps:
-      - name: Dispatch the deployment workflow on release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          gh workflow run deploy-cloudflare.yml --ref release
