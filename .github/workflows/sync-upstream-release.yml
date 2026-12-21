@@ -1,0 +1,116 @@
+name: Sync and deploy upstream release
+
+# This workflow lives on main so that release can remain a pure, fast-forward-only
+# mirror of the selected upstream release commit. GitHub only runs scheduled
+# workflows from the default branch. After release moves, this workflow dispatches
+# the upstream deployment workflow located on release, which uses the repository's
+# GitHub Actions Secrets to deploy to Cloudflare Workers.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-upstream-release
+  cancel-in-progress: false
+
+jobs:
+  fast-forward-release:
+    name: Fast-forward release to latest upstream release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      updated: ${{ steps.sync.outputs.updated }}
+    steps:
+      - name: Check out automation branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Resolve latest upstream release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release_json="$(gh api repos/maillab/cloud-mail/releases/latest)"
+          tag="$(jq -r '.tag_name // empty' <<<"$release_json")"
+
+          if [ -z "$tag" ]; then
+            echo "::error::Could not determine the latest upstream release tag."
+            exit 1
+          fi
+          if [ "$(jq -r '.draft or .prerelease' <<<"$release_json")" != "false" ]; then
+            echo "::error::Latest upstream release ${tag} is a draft or prerelease; refusing to sync."
+            exit 1
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected upstream release tag format: ${tag}"
+            exit 1
+          fi
+
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Latest published upstream release: ${tag}"
+
+      - name: Fast-forward release to upstream tag
+        id: sync
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          upstream_url="https://github.com/maillab/cloud-mail.git"
+          git remote add upstream "$upstream_url" 2>/dev/null || git remote set-url upstream "$upstream_url"
+
+          # Resolve the tag from upstream itself; never trust a caller-supplied SHA.
+          git fetch --no-tags --force upstream "refs/tags/${TAG}:refs/tags/${TAG}"
+          target="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+
+          git fetch --no-tags --force origin "refs/heads/release:refs/remotes/origin/release"
+          current="$(git rev-parse --verify refs/remotes/origin/release)"
+
+          updated=false
+          if [ "$current" = "$target" ]; then
+            echo "release already points at ${TAG} (${target})."
+          elif git merge-base --is-ancestor "$current" "$target"; then
+            git push origin "${target}:refs/heads/release"
+            updated=true
+            echo "release fast-forwarded to ${TAG} (${target})."
+          elif git merge-base --is-ancestor "$target" "$current"; then
+            echo "::warning::release is ahead of the latest published release ${TAG}; no update performed."
+          else
+            echo "::error::release (${current}) and upstream release ${TAG} (${target}) have diverged; refusing a non-fast-forward update."
+            exit 1
+          fi
+
+          echo "updated=${updated}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Upstream release sync"
+            echo ""
+            echo "- Latest published upstream release: \`${TAG}\`"
+            echo "- release before: \`${current}\`"
+            echo "- Target commit: \`${target}\`"
+            echo "- Fast-forwarded: \`${updated}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-release:
+    name: Deploy release to Cloudflare Workers
+    needs: fast-forward-release
+    # Deploy on a new upstream release, or when manually re-running this workflow.
+    if: needs.fast-forward-release.outputs.updated == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch the deployment workflow on release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh workflow run deploy-cloudflare.yml --ref release
